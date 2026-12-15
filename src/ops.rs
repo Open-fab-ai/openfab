@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{bail, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::adapters::registry;
 use crate::adapters::sandbox;
@@ -592,10 +592,41 @@ pub struct ReproduceCheck {
     pub exit_code: i32,
 }
 
+/// Signer DIDs obtained OUT OF BAND (never read from the clone being verified — a
+/// list read from the same clone only proves the clone agrees with itself, issue #56).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SignerAllowlist {
+    #[serde(default)]
+    pub fab: Vec<String>,
+    #[serde(default)]
+    pub maintainers: Vec<String>,
+}
+
+impl SignerAllowlist {
+    pub fn is_empty(&self) -> bool {
+        self.fab.is_empty() && self.maintainers.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ReproduceOutcome {
     pub run_id: String,
     pub signature_valid: bool,
+    /// Fab DID(s) whose signature verified (empty if `signature_valid` is false).
+    pub verified_fab_dids: Vec<String>,
+    /// Sign-off DID(s) whose signature verified.
+    pub verified_signoff_dids: Vec<String>,
+    /// Whether a trusted-signer allowlist was supplied at all (issue #56). False means
+    /// the signature was only checked for self-consistency against its own embedded
+    /// did:key — it does NOT mean the signer is who they claim to be.
+    pub signers_checked: bool,
+    /// True when `signers_checked` is false (self-consistency only, same as
+    /// `signature_valid`), or when it is true AND a verified fab DID is on the
+    /// allowlist. False whenever a checked list does not contain the fab signer.
+    pub fab_trusted: bool,
+    /// Verified sign-off DIDs that are also on the maintainer allowlist. Equal to
+    /// `verified_signoff_dids` when `signers_checked` is false.
+    pub trusted_signoff_dids: Vec<String>,
     pub source_identical: bool,
     /// Whether the embedded acceptance contract was EXECUTED in this verification.
     /// False = attest-only mode: signatures + digests were verified, and
@@ -631,15 +662,18 @@ pub fn reproduce(repo: &Path, run: &str, policy: &Policy) -> Result<ReproduceOut
 /// against the current working tree — no `.openfab/` run-state required. This is the
 /// "clone from any forge (or a tarball) and verify offline" path: signatures, file
 /// digests, and the **embedded acceptance contract** all travel inside the attestation.
+/// `allowlist`, when given, MUST come from somewhere other than this clone (issue #56) —
+/// a list read out of the same clone only proves the clone agrees with itself.
 pub fn reproduce_from_file(
     repo: &Path,
     att_path: &Path,
     policy: &Policy,
     execute_checks: bool,
+    allowlist: Option<&SignerAllowlist>,
 ) -> Result<ReproduceOutcome> {
     let att = Attestation::from_json(&std::fs::read_to_string(att_path)?)
         .with_context(|| format!("reading attestation {}", att_path.display()))?;
-    reproduce_with_mode(repo, &att, policy, execute_checks)
+    reproduce_with_mode(repo, &att, policy, execute_checks, allowlist)
 }
 
 /// The self-contained verification core. Everything it needs is inside `att`:
@@ -653,8 +687,9 @@ pub fn reproduce_from_attestation(
     policy: &Policy,
 ) -> Result<ReproduceOutcome> {
     // Local-run path: the user is re-verifying an artifact THEIR fab produced and
-    // approved, in their own repo — executing the contract here is the point.
-    reproduce_with_mode(repo, att, policy, true)
+    // approved, in their own repo — executing the contract here is the point, and the
+    // fab is implicitly trusted (it is the user's own, already allowlisted at build time).
+    reproduce_with_mode(repo, att, policy, true, None)
 }
 
 /// Verification core with EXPLICIT execution consent. A signed check is producer
@@ -663,13 +698,44 @@ pub fn reproduce_from_attestation(
 /// at signatures + digests and reports the producer's `acceptance_passed` as a
 /// self-report; re-executing the contract is an explicit opt-in (`--run-checks`),
 /// ideally inside a container/VM. (Predicate spec rev 0.1.2, "Verification".)
+///
+/// `allowlist` is the signer-trust gate (issue #56): `verify_signatures` only proves the
+/// signatures are self-consistent with the did:keys carried INSIDE the attestation —
+/// anyone can mint a fresh key and sign over it. Without an allowlist obtained out of
+/// band, `fab_trusted` mirrors `signature_valid` and the caller MUST report that signers
+/// were not checked, never that verification "passed".
 pub fn reproduce_with_mode(
     repo: &Path,
     att: &Attestation,
     policy: &Policy,
     execute_checks: bool,
+    allowlist: Option<&SignerAllowlist>,
 ) -> Result<ReproduceOutcome> {
-    let signature_valid = att.verify_signatures().is_ok();
+    let verified = att.verify_signatures();
+    let signature_valid = verified.is_ok();
+    let (verified_fab_dids, verified_signoff_dids) = match &verified {
+        Ok(v) => (v.fab.clone(), v.humans.clone()),
+        Err(_) => (vec![], vec![]),
+    };
+
+    // Fail-closed: a non-empty allowlist is the only thing that makes a fab signer
+    // "trusted" rather than merely self-consistent. An allowlist with an empty `fab`
+    // list still counts as checked (R18 backstop) — nothing is ever implicitly trusted
+    // once the caller opted into checking.
+    let signers_checked = allowlist.is_some();
+    let (fab_trusted, trusted_signoff_dids) = match allowlist {
+        Some(list) => {
+            let fab_trusted = signature_valid
+                && verified_fab_dids.iter().any(|d| list.fab.contains(d));
+            let trusted = verified_signoff_dids
+                .iter()
+                .filter(|d| list.maintainers.contains(*d))
+                .cloned()
+                .collect();
+            (fab_trusted, trusted)
+        }
+        None => (signature_valid, verified_signoff_dids.clone()),
+    };
 
     // Each generated file must hash-match its recorded digest (bit-identical source).
     let mut source_identical = true;
@@ -708,13 +774,21 @@ pub fn reproduce_with_mode(
     Ok(ReproduceOutcome {
         run_id: att.statement.predicate.spec_ref.clone(),
         signature_valid,
+        verified_fab_dids,
+        verified_signoff_dids,
+        signers_checked,
+        fab_trusted,
+        trusted_signoff_dids,
         source_identical,
         checks_executed: execute_checks,
         producer_acceptance_passed: att.statement.predicate.acceptance_passed,
         all_acceptance_passed: execute_checks && all_passed,
         // "reproducible" is only claimable when the contract actually ran here (R14:
         // no vacuous pass) — attest-only verification reports signatures + digests.
-        reproducible: signature_valid && source_identical && execute_checks && all_passed,
+        // Gated on `fab_trusted`, not `signature_valid`: a self-consistent signature
+        // from an untrusted, freshly-minted key must never be called "reproducible"
+        // once an allowlist was supplied (issue #56).
+        reproducible: fab_trusted && source_identical && execute_checks && all_passed,
         checks,
         files_checked,
     })
@@ -1177,8 +1251,10 @@ mod tests {
 
         // Default (attest-only) verification: signatures + digests, NO execution of the
         // producer-supplied contract — a signed check is not thereby safe to run.
-        let r = reproduce_from_file(&repo, &att, &Policy::default(), false).unwrap();
+        let r = reproduce_from_file(&repo, &att, &Policy::default(), false, None).unwrap();
         assert!(r.signature_valid && r.source_identical);
+        assert!(!r.signers_checked, "no allowlist was given");
+        assert!(!r.verified_fab_dids.is_empty(), "the fab DID must be reported");
         assert!(
             !r.checks_executed && r.checks.is_empty(),
             "attest-only must not execute"
@@ -1190,11 +1266,73 @@ mod tests {
         );
 
         // Opt-in execution: the frozen contract actually runs and the claim upgrades.
-        let r = reproduce_from_file(&repo, &att, &Policy::default(), true).unwrap();
+        let r = reproduce_from_file(&repo, &att, &Policy::default(), true, None).unwrap();
         assert!(
             r.checks_executed && r.signature_valid && r.source_identical && r.all_acceptance_passed
         );
         assert!(r.reproducible);
+    }
+
+    #[test]
+    fn verify_file_rejects_untrusted_signer_when_allowlist_given() {
+        // Issue #56: `verify-file` must not call an artifact verified just because its
+        // signature is self-consistent with the did:key carried INSIDE the attestation
+        // — anyone can mint a fresh key. Supplying an allowlist that does not contain
+        // the fab's DID must fail the check even though the signature is otherwise valid.
+        let repo = tmp_repo("untrusted-signer");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        std::fs::write(repo.join("app/index.html"), "<div id=\"app\">hi</div>\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "factory output"]);
+
+        let spec = Spec::from_yaml(
+            "id: untrusted-demo\nversion: 1\nintent: existing app\ntarget_dir: app\nacceptance:\n  - id: a1\n    check: \"test -f app/index.html\"\n    must_pass: true\n",
+        )
+        .unwrap();
+        let rec = attest(&repo, spec, "solo", &Policy::default()).unwrap();
+        let att = repo.join(&rec.attestation_repo_path);
+
+        // No allowlist: self-consistency only, never reported as checked or trusted-by-default.
+        let unchecked = reproduce_from_file(&repo, &att, &Policy::default(), false, None).unwrap();
+        assert!(unchecked.signature_valid);
+        assert!(!unchecked.signers_checked);
+
+        // An allowlist that does not include this fab's DID must fail.
+        let bogus_allowlist = SignerAllowlist {
+            fab: vec!["did:key:zSomeoneElsesKey".to_string()],
+            maintainers: vec![],
+        };
+        let rejected = reproduce_from_file(
+            &repo,
+            &att,
+            &Policy::default(),
+            false,
+            Some(&bogus_allowlist),
+        )
+        .unwrap();
+        assert!(rejected.signers_checked);
+        assert!(rejected.signature_valid, "signature is still self-consistent");
+        assert!(!rejected.fab_trusted, "fab DID is not on the allowlist");
+        assert!(!rejected.reproducible);
+
+        // The real fab DID, once allowlisted, is trusted.
+        let real_allowlist = SignerAllowlist {
+            fab: unchecked.verified_fab_dids.clone(),
+            maintainers: vec![],
+        };
+        let accepted = reproduce_from_file(
+            &repo,
+            &att,
+            &Policy::default(),
+            false,
+            Some(&real_allowlist),
+        )
+        .unwrap();
+        assert!(accepted.signers_checked);
+        assert!(accepted.fab_trusted);
     }
 
     #[test]

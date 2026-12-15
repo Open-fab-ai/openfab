@@ -230,7 +230,8 @@ runs `openfab verify` / `reproduce` **locally, touching no forge API**:
 | What you can re-confirm / 可复验 | From what (all in the clone) / 凭据来源 |
 |---|---|
 | **Integrity / 完整性** | per-file sha256 vs the attestation |
-| **Authenticity / 真实性** | maintainers' `did:key` signatures over the artifact hash |
+| **Self-consistency** | signatures verify against the did:key(s) carried inside the attestation |
+| **Authenticity / 真实性** | the verified did:key(s), checked against a trusted-signer list **you supply from outside the clone** (`--trusted-fab` / `--allowlist`) |
 | **Provenance / 溯源** | generation predicate (human/AI, model, prompt-hash) |
 | **Conformance / 达标** | re-run the frozen contract on the committed bytes |
 
@@ -245,9 +246,13 @@ command proves it from a bare clone:
 ```
 openfab verify-file --repo . --att provenance/<spec>-vN.att.json
   → signatures valid · source bit-identical · acceptance_passed = true (producer self-report)
-  → ✅ attest-only verification passed — verified offline, no .openfab/ run-state
+  → ⚠️  attest-only: signatures self-consistent, signers NOT checked (no trusted-signer list given)
 
-openfab verify-file --repo . --att provenance/<spec>-vN.att.json --run-checks
+openfab verify-file --repo . --att provenance/<spec>-vN.att.json --trusted-fab did:key:z6Mk…A
+  → signatures valid · fab signer did:key:z6Mk…A is on the trusted allowlist · source bit-identical
+  → ✅ verified — verified offline, no .openfab/ run-state
+
+openfab verify-file --repo . --att provenance/<spec>-vN.att.json --trusted-fab did:key:z6Mk…A --run-checks
   → signatures valid · source bit-identical · 4/4 embedded checks re-passed
   → ✅ reproducible — contract re-executed by THIS verifier (opt-in)
 ```
@@ -260,11 +265,21 @@ That is "swappable forge" in the operational sense — useful, but secondary to 
 
 ### 7.3 Honest nuance / 诚实细节
 
-The verifier needs the repo's **maintainer allowlist** (the did:keys allowed to
-sign) — but that **also travels in git** (`.openfab/maintainers/`), so verification
-stays fully self-contained. What you decide out-of-band is whether you *trust those
-identities*: OpenFab proves *they signed*, not *that they are trustworthy people*.
-/ OpenFab 证明"他们签了名"，不证明"这些人可信"。
+For the run-state paths (`openfab verify`, the sign-off gate), the maintainer
+allowlist lives in `.openfab/maintainers/`, inside the repo you are already working
+in — self-contained is the right description there, because the repo itself is the
+one you trust.
+
+`verify-file` is a different case: it is the "clone from anywhere, or a bare tarball"
+path, and the clone itself may be exactly what you don't trust. Reading a
+trusted-signer list out of that same clone would only prove the clone agrees with
+itself — not that the signer is who they claim to be (issue #56). So `verify-file`
+does **not** fall back to `.openfab/maintainers/`: without a list you pass in from
+outside the clone (`--trusted-fab` / `--trusted-maintainer` / `--allowlist`), it
+reports signatures as self-consistent and says plainly that signers were not
+checked. What you still decide out-of-band is whether you *trust those identities*:
+OpenFab proves *they signed*, not *that they are trustworthy people*. / OpenFab
+证明"他们签了名"，不证明"这些人可信"。
 
 **vs GitHub:** GitHub's Artifact Attestations live in **GitHub's** attestation
 store — forge-locked; leave GitHub and they're gone. OpenFab's live in the git

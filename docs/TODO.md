@@ -147,6 +147,26 @@ code. This is a design task, not an implementation task, yet.
 
 ## Backlog (from the former ROADMAP)
 
+- **Issue #56 follow-ups (not fixed in the Rust `verify-file` PR — own session, R8):**
+  - `web/ops_browser.js`'s browser-side verify (`verifyFile`-equivalent, around line
+    297) has the SAME gap `verify-file` had: it checks signatures against the did:key
+    carried inside the attestation and never against an out-of-band trusted-signer
+    list. Needs the same `--trusted-fab`/allowlist treatment as the Rust CLI, with its
+    own test (no browser test harness exists yet for this file — add one first).
+  - Related low-severity findings from imran-siddique's follow-up comment on #56, in
+    `ops::verify`, `cmd_verify`, and `reputation::compute` — read that comment before
+    starting; not triaged yet.
+  - **`--run-checks` executes embedded acceptance commands before any signature/digest/
+    allowlist check** (`reproduce_with_mode`, gated only on `execute_checks`, both
+    before and after the #56 fix — GPT review flagged it while reviewing that PR). This
+    is explicitly documented, deliberate behavior ("a valid signature does NOT make a
+    check safe to run" — the isolation requirement is the opt-in's whole point, not a
+    gap this fix created), but it means a `--run-checks` user who runs an untrusted
+    artifact's checks on their own machine takes that risk even when the signer turns
+    out to be untrusted. Worth a second look: either require `fab_trusted`/digest match
+    before executing anything (changes behavior, needs its own review for what it
+    breaks), or at minimum make the CLI's `--run-checks` help text say this applies
+    even when an allowlist is later supplied.
 - **Generation predicate v0.2 (spec evolution — do not wait on any standards body).**
   The spec is versioned precisely so it can evolve on its own clock; if a community
   process (OpenSSF/TODO) later picks it up, the current draft is the input, not a blocker.

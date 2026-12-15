@@ -47,6 +47,17 @@ human-readable + machine-readable definition of the predicate. This is that defi
 > trailer is given**: a verifier presented with a commit's trailer lines must
 > compare them against `agent.id`/`agent.tools`, and a disagreement fails
 > verification. No previously conforming attestation is invalidated.
+>
+> **rev 0.1.6 (clarifying, non-breaking):** step 2 of **Verification** ("authenticity")
+> is re-stated: checking a signature against the `keyid` carried INSIDE the attestation
+> only proves the signature is self-consistent with that did:key — it does NOT prove
+> who holds the corresponding private key. A list of trusted did:keys read from the
+> same clone being verified only proves the clone agrees with itself. Authenticity
+> (as opposed to self-consistency) requires a trusted-signer list the verifier
+> obtained OUT OF BAND (a prior release, a separate trust-root file, a side channel),
+> and a verifier that checked signatures without such a list MUST report "signatures
+> self-consistent, signers not checked", never that authenticity (or verification)
+> "passed" (issue #56).
 
 ---
 
@@ -254,9 +265,13 @@ A verifier needs only the committed artifact (source + this attestation).
 1. recompute each `subject`/`generated` file `sha256` → integrity;
 2. verify the ed25519 `signatures` against their `keyid` (did:key) over the preimages
    defined in **Signature coverage** above (raw statement authoritative, duplicates
-   refused) → authenticity, and read authorship/attribution from the predicate. In
-   this mode `acceptance_passed` MUST be treated as the **producer's self-report**,
-   not a verified property.
+   refused), and read authorship/attribution from the predicate. This step alone only
+   shows the signatures are **self-consistent** with the did:keys carried inside the
+   attestation — it is NOT authenticity (rev 0.1.6; issue #56). Authenticity requires
+   checking the verified `keyid`(s) against a trusted-signer list obtained OUT OF
+   BAND; a verifier that skips that check MUST say so ("signers not checked"), never
+   that verification "passed". In this mode `acceptance_passed` MUST be treated as
+   the **producer's self-report**, not a verified property.
 
 **Opt-in mode (conformance) — step 3, explicit consent required:**
 3. re-run the embedded `acceptance` checks → conformance. Because the checks are

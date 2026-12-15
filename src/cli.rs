@@ -159,6 +159,20 @@ enum Cmd {
         /// disagreeing trailer FAILS verification (spec rev 0.1.5).
         #[arg(long = "trailer")]
         trailer: Vec<String>,
+        /// A trusted fab did:key (repeatable). MUST be obtained OUT OF BAND — never by
+        /// reading this same clone, which only proves the clone agrees with itself
+        /// (issue #56). When this or --trusted-maintainer or --allowlist is given,
+        /// verification fails unless the attestation's fab signer is on the list.
+        #[arg(long = "trusted-fab")]
+        trusted_fab: Vec<String>,
+        /// A trusted maintainer did:key (repeatable), same out-of-band requirement as
+        /// --trusted-fab. Only sign-offs by a listed DID are reported as trusted.
+        #[arg(long = "trusted-maintainer")]
+        trusted_maintainer: Vec<String>,
+        /// JSON file `{"fab": ["did:key:..."], "maintainers": ["did:key:..."]}`, merged
+        /// with --trusted-fab / --trusted-maintainer.
+        #[arg(long)]
+        allowlist: Option<PathBuf>,
     },
     /// Attest EXISTING files (no generation): sign + gate code your own AI factory already
     /// produced. Reads the files under the spec's target_dir, runs the acceptance contract,
@@ -276,7 +290,21 @@ pub fn run() -> Result<()> {
             policy,
             run_checks,
             trailer,
-        } => cmd_verify_file(&repo, &att, policy.as_deref(), run_checks, &trailer),
+            trusted_fab,
+            trusted_maintainer,
+            allowlist,
+        } => {
+            let allowlist =
+                load_allowlist(&trusted_fab, &trusted_maintainer, allowlist.as_deref())?;
+            cmd_verify_file(
+                &repo,
+                &att,
+                policy.as_deref(),
+                run_checks,
+                &trailer,
+                allowlist.as_ref(),
+            )
+        }
         Cmd::Attest {
             spec,
             repo,
@@ -518,16 +546,45 @@ fn cmd_signoff(repo: &Path, run: &str, as_name: &str, policy_path: Option<&Path>
     Ok(())
 }
 
+/// Merge `--trusted-fab`/`--trusted-maintainer` with an optional `--allowlist` JSON
+/// file into one `SignerAllowlist`. Returns `None` when nothing was given at all —
+/// that is the "signers not checked" case, distinct from an allowlist that was given
+/// but happens to be empty (which still counts as checked; see `reproduce_with_mode`).
+fn load_allowlist(
+    trusted_fab: &[String],
+    trusted_maintainer: &[String],
+    allowlist_path: Option<&Path>,
+) -> Result<Option<ops::SignerAllowlist>> {
+    let mut list = ops::SignerAllowlist {
+        fab: trusted_fab.to_vec(),
+        maintainers: trusted_maintainer.to_vec(),
+    };
+    let file_given = allowlist_path.is_some();
+    if let Some(p) = allowlist_path {
+        let text = std::fs::read_to_string(p)
+            .map_err(|e| anyhow::anyhow!("read allowlist {}: {e}", p.display()))?;
+        let from_file: ops::SignerAllowlist = serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("parse allowlist {}: {e}", p.display()))?;
+        list.fab.extend(from_file.fab);
+        list.maintainers.extend(from_file.maintainers);
+    }
+    if list.is_empty() && !file_given {
+        return Ok(None);
+    }
+    Ok(Some(list))
+}
+
 fn cmd_verify_file(
     repo: &Path,
     att: &Path,
     policy_path: Option<&Path>,
     run_checks: bool,
     trailers: &[String],
+    allowlist: Option<&ops::SignerAllowlist>,
 ) -> Result<()> {
     let repo = abs(repo)?;
     let policy = load_policy(policy_path)?;
-    let out = ops::reproduce_from_file(&repo, att, &policy, run_checks)?;
+    let out = ops::reproduce_from_file(&repo, att, &policy, run_checks, allowlist)?;
     println!("== openfab verify-file: {} ==", out.run_id);
     if !trailers.is_empty() {
         // A trailer, once given, MUST be compared (F8, spec rev 0.1.5).
@@ -543,6 +600,12 @@ fn cmd_verify_file(
         yn(out.source_identical),
         out.files_checked
     );
+    if out.signature_valid {
+        println!("  fab signer DID(s): {}", out.verified_fab_dids.join(", "));
+        if !out.verified_signoff_dids.is_empty() {
+            println!("  sign-off DID(s): {}", out.verified_signoff_dids.join(", "));
+        }
+    }
     for c in &out.checks {
         println!(
             "  [{}] {} — `{}`",
@@ -551,15 +614,42 @@ fn cmd_verify_file(
             c.check
         );
     }
+    if !out.signature_valid || !out.source_identical {
+        bail!("verification FAILED (signature or digest mismatch)");
+    }
+    if out.signers_checked && !out.fab_trusted {
+        bail!(
+            "verification FAILED: fab signer DID(s) [{}] are not on the trusted allowlist \
+             (--trusted-fab / --allowlist)",
+            out.verified_fab_dids.join(", ")
+        );
+    }
+    if out.signers_checked {
+        println!(
+            "  trusted sign-off(s): {}/{} ({})",
+            out.trusted_signoff_dids.len(),
+            out.verified_signoff_dids.len(),
+            if out.trusted_signoff_dids.is_empty() {
+                "none".to_string()
+            } else {
+                out.trusted_signoff_dids.join(", ")
+            }
+        );
+    }
     if !out.checks_executed {
-        if !out.signature_valid || !out.source_identical {
-            bail!("verification FAILED (signature or digest mismatch)");
-        }
         println!(
             "  producer self-report: acceptance_passed = {} (NOT re-executed here)",
             out.producer_acceptance_passed
         );
-        println!("✅ attest-only verification passed: signatures valid, source bit-identical.");
+        if out.signers_checked {
+            println!("✅ verified: fab signer is on the trusted allowlist, source bit-identical.");
+        } else {
+            println!(
+                "⚠️  attest-only: signatures self-consistent, signers NOT checked — no \
+                 --trusted-fab/--trusted-maintainer/--allowlist given. The did:key inside this \
+                 file proves nothing about who holds it; obtain a trusted DID out of band."
+            );
+        }
         println!("   To also re-execute the embedded acceptance contract in YOUR environment,");
         println!("   re-run with --run-checks (checks run as your user; a valid signature does");
         println!("   NOT make a check safe to run — prefer a container/VM for foreign artifacts).");
@@ -571,9 +661,17 @@ fn cmd_verify_file(
         );
     }
     if !out.reproducible {
-        bail!("NOT reproducible (signature / digest / acceptance mismatch)");
+        bail!("NOT reproducible (signature / digest / acceptance mismatch, no embedded checks, or signer not on the trusted allowlist)");
     }
-    println!("✅ reproducible: signature valid, source bit-identical, contract re-passed — verified offline, no run-state.");
+    if out.signers_checked {
+        println!("✅ reproducible: fab signer trusted, signature valid, source bit-identical, contract re-passed.");
+    } else {
+        println!(
+            "⚠️  contract re-passed, source bit-identical, no run-state needed — but signers \
+             were NOT checked (no --trusted-fab/--trusted-maintainer/--allowlist given). Do \
+             NOT treat this as verified authenticity."
+        );
+    }
     Ok(())
 }
 

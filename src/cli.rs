@@ -294,7 +294,8 @@ pub fn run() -> Result<()> {
             trusted_maintainer,
             allowlist,
         } => {
-            let allowlist = load_allowlist(&trusted_fab, &trusted_maintainer, allowlist.as_deref())?;
+            let allowlist =
+                load_allowlist(&trusted_fab, &trusted_maintainer, allowlist.as_deref())?;
             cmd_verify_file(
                 &repo,
                 &att,
@@ -562,8 +563,8 @@ fn load_allowlist(
     if let Some(p) = allowlist_path {
         let text = std::fs::read_to_string(p)
             .map_err(|e| anyhow::anyhow!("read allowlist {}: {e}", p.display()))?;
-        let from_file: ops::SignerAllowlist =
-            serde_json::from_str(&text).map_err(|e| anyhow::anyhow!("parse allowlist {}: {e}", p.display()))?;
+        let from_file: ops::SignerAllowlist = serde_json::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("parse allowlist {}: {e}", p.display()))?;
         list.fab.extend(from_file.fab);
         list.maintainers.extend(from_file.maintainers);
     }
@@ -660,14 +661,15 @@ fn cmd_verify_file(
         );
     }
     if !out.reproducible {
-        bail!("NOT reproducible (signature / digest / acceptance mismatch, or signer not on the trusted allowlist)");
+        bail!("NOT reproducible (signature / digest / acceptance mismatch, no embedded checks, or signer not on the trusted allowlist)");
     }
     if out.signers_checked {
         println!("✅ reproducible: fab signer trusted, signature valid, source bit-identical, contract re-passed.");
     } else {
         println!(
-            "⚠️  reproducible (signers NOT checked): signature self-consistent, source \
-             bit-identical, contract re-passed — verified offline, no run-state."
+            "⚠️  contract re-passed, source bit-identical, no run-state needed — but signers \
+             were NOT checked (no --trusted-fab/--trusted-maintainer/--allowlist given). Do \
+             NOT treat this as verified authenticity."
         );
     }
     Ok(())

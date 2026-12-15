@@ -785,10 +785,17 @@ pub fn reproduce_with_mode(
         all_acceptance_passed: execute_checks && all_passed,
         // "reproducible" is only claimable when the contract actually ran here (R14:
         // no vacuous pass) — attest-only verification reports signatures + digests.
+        // `!checks.is_empty()`: a pre-v0.2 attestation with zero embedded checks must
+        // not be called reproducible just because an empty list vacuously "all passed"
+        // (R14, found in GPT review of #56's fix).
         // Gated on `fab_trusted`, not `signature_valid`: a self-consistent signature
         // from an untrusted, freshly-minted key must never be called "reproducible"
         // once an allowlist was supplied (issue #56).
-        reproducible: fab_trusted && source_identical && execute_checks && all_passed,
+        reproducible: fab_trusted
+            && source_identical
+            && execute_checks
+            && all_passed
+            && !checks.is_empty(),
         checks,
         files_checked,
     })
@@ -1333,6 +1340,76 @@ mod tests {
         .unwrap();
         assert!(accepted.signers_checked);
         assert!(accepted.fab_trusted);
+
+        // Same rejection holds with --run-checks (execute_checks = true): an untrusted
+        // signer must not become reproducible just because its (producer-authored)
+        // checks happen to pass (GPT review of #56's fix: the prior test only covered
+        // execute_checks = false, which would pass even without the fab_trusted gate).
+        let rejected_with_checks = reproduce_from_file(
+            &repo,
+            &att,
+            &Policy::default(),
+            true,
+            Some(&bogus_allowlist),
+        )
+        .unwrap();
+        assert!(!rejected_with_checks.fab_trusted);
+        assert!(
+            !rejected_with_checks.reproducible,
+            "an untrusted signer's checks passing must not make it reproducible"
+        );
+    }
+
+    #[test]
+    fn reproducible_requires_at_least_one_executed_check() {
+        // R14 (no vacuous pass), found in GPT review of #56's fix: a pre-v0.2
+        // attestation with zero embedded acceptance checks must never be called
+        // "reproducible" just because an empty check list vacuously "all passed".
+        let repo = tmp_repo("empty-checks");
+        git(&repo, &["init", "-q"]);
+        git(&repo, &["config", "user.email", "t@t"]);
+        git(&repo, &["config", "user.name", "t"]);
+        std::fs::create_dir_all(repo.join("app")).unwrap();
+        let content = "<div id=\"app\">hi</div>\n";
+        std::fs::write(repo.join("app/index.html"), content).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-qm", "factory output"]);
+
+        let fab = crate::core::identity::Identity::generate("fab").unwrap();
+        let input = crate::core::provenance::GenerationInput {
+            spec_ref: "empty-checks#v1".to_string(),
+            app_name: "empty-checks".to_string(),
+            source_bundle_sha256: "n/a".to_string(),
+            agent_did: fab.did(),
+            base_name: "mock".to_string(),
+            model: "mock-1".to_string(),
+            prompt: "build a thing".to_string(),
+            params: serde_json::json!({}),
+            generated: vec![crate::core::provenance::GeneratedRange {
+                path: "app/index.html".to_string(),
+                lines: "1".to_string(),
+                sha256: sha256_hex(content.as_bytes()),
+                author: "ai".to_string(),
+            }],
+            materials: vec![],
+            acceptance_passed: true,
+            acceptance: vec![], // pre-v0.2 shape: no embedded checks travel with the file
+        };
+        let att = Attestation::build_and_sign(input, &fab).unwrap();
+        let allowlist = SignerAllowlist {
+            fab: vec![fab.did()],
+            maintainers: vec![],
+        };
+
+        let out = reproduce_with_mode(&repo, &att, &Policy::default(), true, Some(&allowlist))
+            .unwrap();
+        assert!(out.fab_trusted, "signer is on the allowlist");
+        assert!(out.source_identical);
+        assert!(out.checks.is_empty(), "no checks were embedded to run");
+        assert!(
+            !out.reproducible,
+            "zero executed checks must not count as a reproduced contract"
+        );
     }
 
     #[test]
